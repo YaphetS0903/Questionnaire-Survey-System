@@ -1,0 +1,11 @@
+import { Worker } from 'node:worker_threads';
+import { mkdir } from 'node:fs/promises';
+import path from 'node:path';
+import { PNG } from 'pngjs';
+import { declarationTemplate } from '../src/server/template.js';
+const p=new PNG({width:360,height:120});p.data.fill(255);for(let x=30;x<300;x++)for(let y=0;y<4;y++){const i=((50+Math.round(15*Math.sin(x/16))+y)*360+x)*4;p.data[i]=20;p.data[i+1]=50;p.data[i+2]=30;}
+const sample={id:'SAMPLE-NOT-A-REAL-DECLARATION',snapshot:{name:'虚构示例员工',employeeNo:'SAMPLE0001',department:'排版验收部门／示例车间'},valid:true,submitted_at:'2026-12-03T04:30:00Z',signature:'data:image/png;base64,'+PNG.sync.write(p).toString('base64'),answers:{position:'示例岗位（本文件不代表真实申报）',joinedAt:'2026-01-02',phone:'示例，不是真实电话',internal:{none:false,rows:[{internal_name:'示例亲属甲',internal_relation:'兄弟',internal_work:'示例制造部／操作岗位',internal_reporting:'否',internal_note:'以下内容全部为自动排版测试，不能用于人事判断。'},{internal_name:'示例熟人乙',internal_relation:'同学',internal_work:'示例质量部／检验岗位',internal_reporting:'否',internal_note:'用于验证同组多条明细。'}]},external:{none:false,rows:[{external_name:'示例关系人丙',external_relation:'邻居',external_company:'虚构供应单位',external_business:'这是长内容分页样本。'.repeat(100),external_note:'无实际业务含义'}]},family:{none:false,rows:[{family_name:'示例家属丁',family_relation:'父亲',family_work:'示例职业'}]},conflict:{none:true,rows:[]}},corrections:[{username:'排版测试管理员',created_at:'2026-12-03T05:30:00Z',content:'这是一条更正附记，用来确认更正内容与原始签名分开显示。',reason:'虚构排版测试'}]};
+const outputDir=path.resolve('output/pdf');await mkdir(outputDir,{recursive:true});
+const worker=new Worker(new URL('../src/server/export-worker.mjs',import.meta.url),{workerData:{campaign:{...declarationTemplate,requires_signature:true,consent_text:declarationTemplate.consentText,title:'排版样本 · 特定关系人及利益冲突申报表'},responses:[sample],format:'pdf',jobId:'declaration-sample',outputDir,fontPath:path.resolve('assets/fonts/NotoSansCJKsc-Regular.otf')}});
+await new Promise<void>((resolve,reject)=>{let done=false;worker.on('message',m=>{if(m.failed)reject(Error(m.error));if(m.done)done=true;});worker.on('error',reject);worker.on('exit',code=>code===0&&done?resolve():reject(Error('sample export failed')));});
+console.log(path.join(outputDir,'declaration-sample.pdf'));

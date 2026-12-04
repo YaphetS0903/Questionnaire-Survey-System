@@ -1,0 +1,4 @@
+# Update browser assets using an already verified application runtime image.
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE}
+COPY --chown=node:node client/ /app/dist/client/

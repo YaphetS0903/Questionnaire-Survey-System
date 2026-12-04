@@ -1,0 +1,40 @@
+name: tianrui-survey
+services:
+  database:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: survey
+      POSTGRES_USER: survey
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?configure database password}
+    volumes:
+      - ${DATA_ROOT:?configure private data path}/database:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U survey -d survey]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    mem_limit: 768m
+    cpus: 1
+    security_opt: [no-new-privileges:true]
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://survey:${POSTGRES_PASSWORD}@database:5432/survey
+      SESSION_SECRET: ${SESSION_SECRET:?configure session secret}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?configure initial administrator password}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?configure allowed browser origin}
+      TRUST_PROXY: "1"
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+    ports:
+      - 127.0.0.1:${APP_PORT:-18743}:3001
+    volumes:
+      - ${DATA_ROOT}/files:/app/data
+    mem_limit: 1536m
+    cpus: 2
+    security_opt: [no-new-privileges:true]

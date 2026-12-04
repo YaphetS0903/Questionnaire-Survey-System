@@ -1,0 +1,4 @@
+# Compiled-code release using a verified runtime with the same dependency lock.
+ARG RUNTIME_IMAGE
+FROM ${RUNTIME_IMAGE}
+COPY --chown=node:node dist/ /app/dist/

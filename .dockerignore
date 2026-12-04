@@ -1,0 +1,15 @@
+node_modules
+dist
+.data
+.cache
+.secrets
+.env
+.env.*
+.git
+logs
+artifacts
+output
+backups
+*.xlsx
+*.docx
+*.log

@@ -1,0 +1,10 @@
+import { useEffect,useRef,type ReactNode } from 'react';
+import { X,Inbox } from 'lucide-react';
+export function Modal({title,children,onClose,wide=false}:{title:string;children:ReactNode;onClose:()=>void;wide?:boolean}){
+ const ref=useRef<HTMLDivElement>(null),closeRef=useRef(onClose);closeRef.current=onClose;
+ useEffect(()=>{const prior=document.activeElement as HTMLElement|null;ref.current?.focus();const key=(e:KeyboardEvent)=>{if(e.key==='Escape')closeRef.current();if(e.key==='Tab'){const a=ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled),input:not(:disabled),textarea:not(:disabled),select:not(:disabled),a[href]');if(!a?.length)return;const first=a[0],last=a[a.length-1];if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus();}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus();}}};document.addEventListener('keydown',key);return()=>{document.removeEventListener('keydown',key);prior?.focus();};},[]);
+ return <div className="modal-overlay" onMouseDown={e=>e.target===e.currentTarget&&onClose()}><div ref={ref} tabIndex={-1} role="dialog" aria-modal="true" aria-label={title} className={'modal '+(wide?'wide':'')}><div className="modal-header"><h2>{title}</h2><button className="icon-button" aria-label="关闭弹窗" onClick={onClose}><X size={21}/></button></div><div className="modal-body">{children}</div></div></div>;
+}
+export function Empty({title,description,children}:{title:string;description:string;children?:ReactNode}){return <div className="empty-state"><div className="empty-icon"><Inbox size={32}/></div><h2>{title}</h2><p>{description}</p>{children}</div>;}
+export function Badge({mode}:{mode:string}){return <span className={'badge '+(mode==='anonymous'?'purple':'green')}>{mode==='anonymous'?'匿名':'实名'}</span>;}
+export function Stats({items}:{items:{label:string;value:string|number;note?:string}[]}){return <div className="stats-grid">{items.map(item=><div className="stat" key={item.label}><span>{item.label}</span><strong>{item.value}</strong>{item.note&&<small>{item.note}</small>}</div>)}</div>;}
