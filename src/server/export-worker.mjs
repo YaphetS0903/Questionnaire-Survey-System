@@ -16,11 +16,11 @@ async function excel(payload,file){
  const {campaign,responses=[],participants=[]}=payload;
  const book=new ExcelJS.Workbook();book.creator='天瑞内部问卷';
  if(payload.format==='participants'){
-   const s=book.addWorksheet('填写进度');s.addRow(['工号','姓名','部门','填写状态',...(campaign.mode==='named'?['退回原因']:[])]);participants.forEach(p=>s.addRow([p.snapshot.employeeNo,p.snapshot.name,p.snapshot.department,p.status==='submitted'?'已填写':p.refill_required?'待重填':'未填写',...(campaign.mode==='named'?[p.refill_reason??'']:[])]));decorate(s);
+   const s=book.addWorksheet('填写进度');s.addRow(['工号','姓名','部门','填写状态',...(campaign.mode==='named'?['退回原因']:[]),'身份来源']);participants.forEach(p=>s.addRow([p.snapshot.employeeNo,p.snapshot.name,p.snapshot.department,p.status==='submitted'?'已填写':p.refill_required?'待重填':'未填写',...(campaign.mode==='named'?[p.refill_reason??'']:[]),p.identity_unverified?'自主填写（未校验）':'名单已核对']));decorate(s);
  }else{
    const named=campaign.mode==='named',simple=campaign.questions.filter(q=>!['repeater','statement'].includes(q.type));
-   const s=book.addWorksheet('答卷汇总');s.addRow(['答卷编号',...(named?['工号','姓名','部门','提交时间','签名状态']:[]),...simple.map(q=>q.title)]);
-   for(const r of responses)s.addRow([r.id,...(named?[r.snapshot.employeeNo,r.snapshot.name,r.snapshot.department,date(r.submitted_at),r.signature?'已签名':'未要求签名']:[]),...simple.map(q=>clean(r.answers[q.id]))]);decorate(s);
+   const s=book.addWorksheet('答卷汇总');s.addRow(['答卷编号',...(named?['工号','姓名','部门','提交时间','签名状态','身份来源']:[]),...simple.map(q=>q.title)]);
+   for(const r of responses)s.addRow([r.id,...(named?[r.snapshot.employeeNo,r.snapshot.name,r.snapshot.department,date(r.submitted_at),r.signature?'已签名':'未要求签名',r.identity_unverified?'自主填写（未校验）':'名单已核对']:[]),...simple.map(q=>clean(r.answers[q.id]))]);decorate(s);
    let i=0;
    for(const q of campaign.questions.filter(q=>q.type==='repeater')){
      const name=`明细${++i}_${q.title}`.replace(/[\[\]*?:/\\]/g,'').slice(0,31);const tab=book.addWorksheet(name);
@@ -39,7 +39,7 @@ async function pdf(campaign,r,file,font){
  const text=s=>{doc.fontSize(10.5).fillColor('#263831').text(clean(s)||'—',{lineGap:3});doc.moveDown(.35);};
  doc.fillColor('#155c4c').fontSize(19).text(campaign.title,{align:'center'});doc.moveDown(.5);doc.fontSize(9).fillColor('#64756e').text(`申报编号：${r.id}`,{align:'center'});doc.moveDown();
  if(!r.valid){doc.fillColor('#b43d37').fontSize(13).text('此答卷已作废');text(`作废原因：${r.void_reason??''}`);}
- heading('本人信息');text(`姓名：${r.snapshot.name}    工号：${r.snapshot.employeeNo}`);text(`部门：${r.snapshot.department}`);text(`提交时间：${date(r.submitted_at)}`);
+ heading('本人信息');text(`姓名：${r.snapshot.name}    工号：${r.snapshot.employeeNo||'未分配'}`);text(`部门：${r.snapshot.department||'未填写'}`);if(r.identity_unverified)text('身份来源：自主填写（未校验姓名工号）');text(`提交时间：${date(r.submitted_at)}`);
  for(const q of campaign.questions){heading(q.title);if(q.type==='statement'){text(q.description??'');continue;}if(q.type==='repeater'){const g=r.answers[q.id]??{};if(g.none)text('无');else if(!g.rows?.length)text('未填写');else for(let i=0;i<g.rows.length;i++){ensure(80);doc.fontSize(10).fillColor('#155c4c').text(`记录 ${i+1}`);for(const f of q.fields)text(`${f.title}：${clean(g.rows[i][f.id])}`);doc.moveDown(.3);}}else text(r.answers[q.id]);}
  if(campaign.requires_signature){heading('本人承诺');text(campaign.consent_text);text('员工已勾选确认上述本人承诺。');ensure(140);doc.fontSize(11).text('填表人签名：');doc.moveDown(.3);if(r.signature){const image=Buffer.from(r.signature.split(',')[1],'base64');doc.image(image,doc.x,doc.y,{fit:[260,85]});doc.y+=95;}text(`签署时间：${date(r.submitted_at)}`);}
  if(r.corrections?.length){doc.addPage();heading('管理员更正记录（附页）',17);text('本页是管理员记录的更正附记。原签名仅对应原始申报，不表示员工已确认下列更正。');for(const c of r.corrections){heading(`${c.username} · ${date(c.created_at)}`);text(`更正内容：${c.content}`);text(`更正原因：${c.reason}`);}}

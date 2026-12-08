@@ -22,7 +22,7 @@ export interface SurveyDraft {
   consentText: string;
 }
 export type Answers = Record<string, unknown>;
-export interface EmployeeSnapshot { id: string; employeeNo: string; name: string; department: string; position: string; joinedAt: string; }
+export interface EmployeeSnapshot { id: string; employeeNo: string; name: string; department: string; position: string; joinedAt: string; identityVerified?: boolean; }
 export const QUESTION_LABELS: Record<QuestionType,string> = {
   short_text:'单行填空', long_text:'多行填空', single:'单选题', multiple:'多选题', number:'数字', date:'日期', rating:'评分', repeater:'重复明细', statement:'说明文字',
 };

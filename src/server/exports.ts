@@ -3,14 +3,15 @@ import path from 'node:path';
 import type { Database } from './db.js';
 import { DomainError } from '../shared/survey.js';
 import { requireCampaignAvailable } from './lifecycle.js';
+import { participationList,responseIdentityJoin } from './participation.js';
 export async function exportPayload(db:Database,job:any){
  await requireCampaignAvailable(db,job.campaign_id);
  const [campaign]=await db.query('SELECT * FROM campaigns WHERE id=$1',[job.campaign_id]);if(!campaign)throw new DomainError('问卷不存在',404);
- if(job.format==='participants')return {campaign,participants:await db.query("SELECT snapshot,status,refill_required,refill_reason FROM participants WHERE campaign_id=$1 AND ($2='all' OR status=$2 OR ($2='refill' AND refill_required=TRUE)) ORDER BY snapshot->>'department',snapshot->>'employeeNo'",[campaign.id,job.participant_status??'all'])};
+ if(job.format==='participants'){const participants=await participationList(db,campaign.id);return {campaign,participants:participants.filter(p=>!job.participant_status||job.participant_status==='all'||p.status===job.participant_status||job.participant_status==='refill'&&p.refill_required)};}
  if(campaign.mode==='anonymous'&&job.format!=='xlsx')throw new DomainError('匿名问卷仅提供分离的答案与参与名单导出');
  let responses:any[];
  if(campaign.mode==='named'){
-  responses=await db.query(`SELECT r.*,p.snapshot FROM responses r JOIN participants p ON p.campaign_id=r.campaign_id AND p.employee_id=r.employee_id WHERE r.campaign_id=$1 AND r.valid=TRUE ${job.response_id?'AND r.id=$2':''} ORDER BY p.snapshot->>'employeeNo'`,job.response_id?[campaign.id,job.response_id]:[campaign.id]);
+  responses=await db.query(`SELECT r.*,COALESCE(p.snapshot,g.snapshot) snapshot,(r.registration_id IS NOT NULL) identity_unverified FROM responses r ${responseIdentityJoin} WHERE r.campaign_id=$1 AND r.valid=TRUE ${job.response_id?'AND r.id=$2':''} ORDER BY p.snapshot->>'employeeNo'`,job.response_id?[campaign.id,job.response_id]:[campaign.id]);
   const corrections=await db.query('SELECT c.*,a.username FROM corrections c JOIN admins a ON a.id=c.admin_id JOIN responses r ON r.id=c.response_id WHERE r.campaign_id=$1 ORDER BY c.created_at',[campaign.id]);
   for(const r of responses)r.corrections=corrections.filter(c=>c.response_id===r.id);
  }else responses=await db.query('SELECT id,answers FROM responses WHERE campaign_id=$1 AND valid=TRUE ORDER BY random()',[campaign.id]);

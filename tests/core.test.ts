@@ -250,3 +250,83 @@ test('模板选择只读取列表，保存模板和从模板建卷不复制名�
  assert.equal((await send('/admin/questionnaires',{template:'nonexistent-template'})).status,404);
  assert.equal((await send('/admin/questionnaires',{template:{id:'bad'}})).status,400);
 });
+
+const setIdentityCheck=(campaignId:string,verifyIdentity:boolean)=>client.patch('/api/admin/campaigns/'+campaignId).set('X-CSRF-Token',csrf).send({verifyIdentity});
+const register=(publicId:string,person:any={name:'虚构新员工',department:'测试车间'})=>request(server.app).post('/api/public/surveys/'+publicId+'/verify').send(person);
+
+test('姓名工号校验默认开启，可按轮次切换，权限与审计保留',async()=>{
+ const c=await newCampaign(),other=await newCampaign();
+ assert.equal((await request(server.app).get('/api/public/surveys/'+c.publicId)).body.verifyIdentity,true);
+ assert.equal((await register(c.publicId)).status,400);
+ assert.equal((await request(server.app).patch('/api/admin/campaigns/'+c.campaignId).send({verifyIdentity:false})).status,401);
+ assert.equal((await client.patch('/api/admin/campaigns/'+c.campaignId).send({verifyIdentity:false})).status,403);
+ assert.equal((await client.patch('/api/admin/campaigns/'+c.campaignId).set('X-CSRF-Token',csrf).send({verifyIdentity:'false'})).status,400);
+ assert.equal((await setIdentityCheck(c.campaignId,false)).status,200);
+ assert.equal((await setIdentityCheck(c.campaignId,false)).status,200);
+ assert.equal((await request(server.app).get('/api/public/surveys/'+c.publicId)).body.verifyIdentity,false);
+ assert.equal((await request(server.app).get('/api/public/surveys/'+other.publicId)).body.verifyIdentity,true);
+ assert.equal((await db.query("SELECT id FROM audit_events WHERE object_id=$1 AND action='identity_verification'",[c.campaignId])).length,1);
+ assert.equal((await register(c.publicId,{name:'   '})).status,400);
+ assert.equal((await register(c.publicId,{name:'新人',employeeNo:123})).status,400);
+ await client.patch('/api/admin/campaigns/'+c.campaignId).set('X-CSRF-Token',csrf).send({state:'closed'});
+ assert.equal((await setIdentityCheck(c.campaignId,true)).status,200);
+ assert.equal((await client.get('/api/admin/campaigns/'+c.campaignId)).body.campaign.state,'closed');
+ await setIdentityCheck(c.campaignId,false);assert.equal((await register(c.publicId)).status,409);
+ assert.equal((await db.query('SELECT * FROM registrations WHERE campaign_id=$1',[c.campaignId])).length,0);
+});
+
+test('免校验新员工无工号可签名提交、去重、导出并退回重填，不改花名册',async()=>{
+ const c=await newCampaign('named',true),employeeCount=(await db.query('SELECT COUNT(*)::int n FROM employees'))[0].n;
+ await setIdentityCheck(c.campaignId,false);
+ const replies=await Promise.all(Array.from({length:4},()=>register(c.publicId)));assert.ok(replies.every(r=>r.status===200));
+ const identity=replies[0].body;assert.equal(identity.employee.name,'虚构新员工');assert.equal(identity.employee.employeeNo,'');assert.equal(identity.employee.identityVerified,false);
+ assert.equal((await db.query('SELECT * FROM registrations WHERE campaign_id=$1',[c.campaignId])).length,1);
+ assert.equal((await submit(c.publicId,identity.token)).status,400);
+ const sig=ink();const results=await Promise.all(Array.from({length:5},()=>submit(c.publicId,identity.token,{feedback:'新员工无工号的原始申报'},sig)));assert.ok(results.every(r=>r.status===200));
+ const [original]=await db.query('SELECT * FROM responses WHERE campaign_id=$1',[c.campaignId]);assert.ok(original.registration_id);assert.equal(original.employee_id,null);assert.equal(original.signature,sig);
+ assert.equal((await register(c.publicId)).body.submitted,true);
+ assert.equal((await db.query('SELECT COUNT(*)::int n FROM employees'))[0].n,employeeCount);
+ const detail=(await client.get('/api/admin/campaigns/'+c.campaignId)).body;assert.equal(detail.participants.filter((p:any)=>!p.identity_unverified).length,2);assert.equal(detail.participants.filter((p:any)=>p.identity_unverified&&p.status==='submitted').length,1);
+ const list=(await client.get('/api/admin/campaigns/'+c.campaignId+'/responses')).body;assert.equal(list[0].snapshot.name,'虚构新员工');assert.equal(list[0].identity_unverified,true);
+ const answer=(await client.get('/api/admin/responses/'+original.id)).body;assert.equal(answer.response.snapshot.employeeNo,'');assert.equal(answer.response.identity_unverified,true);
+ const payload=await exportPayload(db,{campaign_id:c.campaignId,format:'xlsx'});assert.equal(payload.responses![0].identity_unverified,true);
+ const exported=await runWorker({...payload,format:'xlsx',jobId:'registered-export',outputDir:dir});const workbook=new ExcelJS.Workbook();await workbook.xlsx.readFile(path.join(dir,exported.fileName));assert.equal(workbook.worksheets[0].getCell('G2').text,'自主填写（未校验）');
+ const pdf=await runWorker({...payload,format:'pdf',jobId:'registered-pdf',outputDir:dir,fontPath:path.resolve('assets/fonts/NotoSansCJKsc-Regular.otf')});assert.ok((await readFile(path.join(dir,pdf.fileName))).subarray(0,4).equals(Buffer.from('%PDF')));
+ const roster=await verify(c.publicId);assert.notEqual(roster.employee.identityVerified,false);await submit(c.publicId,roster.token,{feedback:'原名单员工'},sig);
+ const card=(await client.get('/api/admin/questionnaires')).body.find((q:any)=>q.id===c.questionnaireId);assert.equal(card.total,2);assert.equal(card.completed,1);assert.equal(card.registered_count,1);
+ await client.patch('/api/admin/campaigns/'+c.campaignId).set('X-CSRF-Token',csrf).send({state:'closed'});
+ await send('/admin/responses/'+original.id+'/refill',{reason:'请重写完整姓名签名'});
+ const again=(await register(c.publicId)).body;assert.equal(again.refill.reason,'请重写完整姓名签名');assert.equal((await submit(c.publicId,identity.token,{feedback:'旧凭证'},sig)).status,409);
+ await setIdentityCheck(c.campaignId,true);assert.equal((await submit(c.publicId,again.token,{feedback:'不能绕过已开启校验'},sig)).status,409);assert.equal((await register(c.publicId)).status,400);
+ await setIdentityCheck(c.campaignId,false);assert.equal((await submit(c.publicId,again.token,{feedback:'重新签名后的申报'},ink(3))).status,200);
+ const rows=await db.query('SELECT * FROM responses WHERE registration_id=$1',[original.registration_id]);assert.equal(rows.length,2);assert.equal(rows.filter(r=>r.valid).length,1);assert.equal(rows.find(r=>!r.valid).signature,sig);
+});
+
+test('免校验匿名问卷的登记与答卷分离，重复请求不多票，不能个人重置',async()=>{
+ const c=await newCampaign('anonymous');await setIdentityCheck(c.campaignId,false);const v=(await register(c.publicId)).body;assert.equal(v.employee,undefined);
+ const results=await Promise.all(Array.from({length:5},()=>submit(c.publicId,v.token)));assert.ok(results.every(r=>r.status===200));
+ const rows=await db.query('SELECT * FROM responses WHERE campaign_id=$1',[c.campaignId]);assert.equal(rows.length,1);assert.equal(rows[0].employee_id,null);assert.equal(rows[0].registration_id,null);assert.equal(rows[0].submitted_at,null);assert.equal(rows[0].signature,null);
+ const [ledger]=await db.query('SELECT * FROM registrations WHERE campaign_id=$1',[c.campaignId]);assert.equal(ledger.status,'submitted');assert.equal(ledger.response_id,undefined);assert.equal(ledger.submitted_at,undefined);assert.equal(ledger.answers,undefined);
+ const payload=await exportPayload(db,{campaign_id:c.campaignId,format:'xlsx'});assert.equal(payload.responses![0].snapshot,undefined);assert.equal(JSON.stringify(payload.responses).includes('虚构新员工'),false);
+ assert.equal((await send('/admin/responses/'+rows[0].id+'/refill',{reason:'匿名不允许'})).status,409);
+ assert.equal((await register(c.publicId)).body.submitted,true);
+ // Same name in a different department is a separate self-declared participant.
+ const other=await register(c.publicId,{name:'虚构新员工',department:'另一个车间'});assert.equal(other.status,200);assert.ok(other.body.token);
+ await client.delete('/api/admin/questionnaires/'+c.questionnaireId).set('X-CSRF-Token',csrf).send({confirmStop:true});assert.equal((await submit(c.publicId,other.body.token)).status,410);
+ await send('/admin/questionnaires/'+c.questionnaireId+'/restore');assert.equal((await register(c.publicId)).body.submitted,true);
+});
+
+test('重新开启校验与免校验提交并发，关闭校验不放宽截止或删除规则',async()=>{
+ const c=await newCampaign();await setIdentityCheck(c.campaignId,false);const v=(await register(c.publicId)).body;
+ const [toggled,submitted]=await Promise.all([setIdentityCheck(c.campaignId,true),submit(c.publicId,v.token)]);assert.equal(toggled.status,200);assert.ok([200,409].includes(submitted.status));
+ assert.equal((await db.query('SELECT id FROM responses WHERE campaign_id=$1',[c.campaignId])).length,submitted.status===200?1:0);
+ assert.equal((await submit(c.publicId,v.token)).status,409);
+ await setIdentityCheck(c.campaignId,false);await db.query("UPDATE campaigns SET deadline=NOW()-interval '1 minute' WHERE id=$1",[c.campaignId]);assert.equal((await register(c.publicId,{name:'截止后的新人'})).status,409);
+ await client.delete('/api/admin/questionnaires/'+c.questionnaireId).set('X-CSRF-Token',csrf).send({confirmStop:true});assert.equal((await setIdentityCheck(c.campaignId,false)).status,410);
+});
+
+test('免校验迁移可重复运行，实名与匿名身份约束保持有效',async()=>{
+ const [before]=await db.query('SELECT COUNT(*)::int n FROM responses');await migrate(db);const [after]=await db.query('SELECT COUNT(*)::int n FROM responses');assert.equal(after.n,before.n);
+ const c=await newCampaign('anonymous');await setIdentityCheck(c.campaignId,false);await register(c.publicId);const [g]=await db.query('SELECT employee_id FROM registrations WHERE campaign_id=$1',[c.campaignId]);
+ await assert.rejects(db.query("INSERT INTO responses(id,campaign_id,mode,answers,registration_id) VALUES('illegal-anonymous-link',$1,'anonymous','{}'::jsonb,$2)",[c.campaignId,g.employee_id]));
+});

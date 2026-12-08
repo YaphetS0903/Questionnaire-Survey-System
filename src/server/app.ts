@@ -12,6 +12,7 @@ import { parseRoster, type ImportPreview } from './importer.js';
 import { declarationTemplate } from './template.js';
 import { startExportQueue } from './exports.js';
 import { ensureQuestionnaireAvailable, requireCampaignAvailable } from './lifecycle.js';
+import { participationList,responseIdentityJoin } from './participation.js';
 
 export interface AppConfig {rootDir:string;dataDir:string;secret:string;adminUsername:string;adminPassword:string;publicOrigin:string;isProd:boolean;trustProxy:boolean;secureCookies?:boolean;enableQueue?:boolean;fontPath:string;}
 const json=(v:unknown)=>JSON.stringify(v);
@@ -84,7 +85,7 @@ export async function createApp(db:Database,config:AppConfig){
   }));
   app.get('/api/admin/questionnaires',asyncRoute(async(req,res)=>{
     const includeDeleted=req.query.includeDeleted==='1';
-    res.json(await db.query(`SELECT q.id,q.title,q.description,q.mode,q.requires_signature,q.version,q.created_at,q.updated_at,q.deleted_at,c.id campaign_id,c.public_id,c.state,c.deadline,(SELECT COUNT(*)::int FROM participants p WHERE p.campaign_id=c.id) total,(SELECT COUNT(*)::int FROM participants p WHERE p.campaign_id=c.id AND p.status='submitted') completed,(SELECT COUNT(*)::int FROM responses r WHERE r.campaign_id=c.id) response_count FROM questionnaires q LEFT JOIN campaigns c ON c.questionnaire_id=q.id WHERE ($1::boolean OR q.deleted_at IS NULL) ORDER BY q.created_at DESC`,[includeDeleted]));
+    res.json(await db.query(`SELECT q.id,q.title,q.description,q.mode,q.requires_signature,q.version,q.created_at,q.updated_at,q.deleted_at,c.id campaign_id,c.public_id,c.state,c.deadline,c.verify_identity,(SELECT COUNT(*)::int FROM registrations g WHERE g.campaign_id=c.id AND g.status='submitted') registered_count,(SELECT COUNT(*)::int FROM participants p WHERE p.campaign_id=c.id) total,(SELECT COUNT(*)::int FROM participants p WHERE p.campaign_id=c.id AND p.status='submitted') completed,(SELECT COUNT(*)::int FROM responses r WHERE r.campaign_id=c.id) response_count FROM questionnaires q LEFT JOIN campaigns c ON c.questionnaire_id=q.id WHERE ($1::boolean OR q.deleted_at IS NULL) ORDER BY q.created_at DESC`,[includeDeleted]));
   }));
   app.post('/api/admin/questionnaires',asyncRoute(async(req,res)=>{
     let source=req.body;
@@ -134,6 +135,7 @@ export async function createApp(db:Database,config:AppConfig){
   }));
   app.post('/api/admin/questionnaires/:id/publish',asyncRoute(async(req,res)=>{
     const deadline=req.body?.deadline?new Date(req.body.deadline):null;if(deadline&&(Number.isNaN(deadline.getTime())||deadline.getTime()<=Date.now()))throw new DomainError('截止时间必须晚于当前时间');
+    if(req.body?.verifyIdentity!==undefined&&typeof req.body.verifyIdentity!=='boolean')throw new DomainError('校验开关设置无效');
     const campaignId=randomUUID(),publicId=randomToken().slice(0,22);
     await db.transaction(async tx=>{
       const [q]=await tx.query('SELECT * FROM questionnaires WHERE id=$1 FOR UPDATE',[req.params.id]);ensureQuestionnaireAvailable(q);validateDraft(questionData(q));
@@ -143,32 +145,42 @@ export async function createApp(db:Database,config:AppConfig){
       else if(audience==='employees'){if(!Array.isArray(req.body.employeeIds))throw new DomainError('请选择员工');employees=employees.filter(e=>req.body.employeeIds.includes(e.id));}
       else if(audience!=='all')throw new DomainError('填写范围无效');
       if(!employees.length)throw new DomainError('应填名单为空，请先导入或选择员工');if(q.mode==='anonymous'&&employees.length<2)throw new DomainError('匿名问卷至少面向两名员工，单人补报请用实名');
-      await tx.query('INSERT INTO campaigns(id,public_id,questionnaire_id,title,description,mode,questions,consent_text,requires_signature,version,deadline) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)',[campaignId,publicId,q.id,q.title,q.description,q.mode,json(q.questions),q.consent_text,q.requires_signature,q.version,deadline?.toISOString()??null]);
+      await tx.query('INSERT INTO campaigns(id,public_id,questionnaire_id,title,description,mode,questions,consent_text,requires_signature,version,deadline,verify_identity) VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12)',[campaignId,publicId,q.id,q.title,q.description,q.mode,json(q.questions),q.consent_text,q.requires_signature,q.version,deadline?.toISOString()??null,req.body?.verifyIdentity??true]);
       const ps=employees.map(e=>({employeeId:e.id,snapshot:snapshot(e)}));
       await tx.query(`INSERT INTO participants(campaign_id,employee_id,snapshot) SELECT $1,x."employeeId",x.snapshot FROM jsonb_to_recordset($2::jsonb) AS x("employeeId" text,snapshot jsonb)`,[campaignId,json(ps)]);await audit(tx,res.locals.admin.admin_id,'publish',campaignId,`${employees.length}人`);
     });res.json({campaignId,publicId});
   }));
-  app.get('/api/admin/campaigns/:id',asyncRoute(async(req,res)=>{await requireCampaignAvailable(db,req.params.id);const [c]=await db.query('SELECT * FROM campaigns WHERE id=$1',[req.params.id]);if(!c)throw new DomainError('收集轮次不存在',404);const participants=await db.query('SELECT snapshot,status,refill_required,refill_reason FROM participants WHERE campaign_id=$1 ORDER BY snapshot->>\'department\',snapshot->>\'employeeNo\'',[c.id]);res.json({campaign:c,participants});}));
-  app.patch('/api/admin/campaigns/:id',asyncRoute(async(req,res)=>{await requireCampaignAvailable(db,req.params.id);if(!['open','closed'].includes(req.body?.state))throw new DomainError('收集状态无效');const rows=await db.query('UPDATE campaigns SET state=$1 WHERE id=$2 RETURNING id',[req.body.state,req.params.id]);if(!rows.length)throw new DomainError('轮次不存在',404);await audit(db,res.locals.admin.admin_id,'collection_state',String(req.params.id),req.body.state);res.json({ok:true});}));
-  app.get('/api/admin/campaigns/:id/responses',asyncRoute(async(req,res)=>{await requireCampaignAvailable(db,req.params.id);const [c]=await db.query('SELECT mode FROM campaigns WHERE id=$1',[req.params.id]);if(!c)throw new DomainError('问卷不存在',404);if(c.mode==='anonymous'){const rows=await db.query('SELECT id,answers,submitted_day,valid FROM responses WHERE campaign_id=$1 AND valid=TRUE ORDER BY random()',[req.params.id]);res.json(rows);}else res.json(await db.query(`SELECT r.id,r.answers,r.submitted_at,r.valid,r.void_reason,r.returned_for_refill,p.snapshot,(SELECT COUNT(*)::int FROM corrections c WHERE c.response_id=r.id) corrections_count FROM responses r JOIN participants p ON p.employee_id=r.employee_id AND p.campaign_id=r.campaign_id WHERE r.campaign_id=$1 ORDER BY r.submitted_at DESC`,[req.params.id]));}));
-  app.get('/api/admin/responses/:id',asyncRoute(async(req,res)=>{const [r]=await db.query('SELECT * FROM responses WHERE id=$1',[req.params.id]);if(!r)throw new DomainError('答卷不存在',404);await requireCampaignAvailable(db,r.campaign_id);const [c]=await db.query('SELECT * FROM campaigns WHERE id=$1',[r.campaign_id]);if(c.mode==='anonymous'){res.json({response:{id:r.id,answers:r.answers,valid:r.valid},campaign:c,corrections:[]});return;}const [p]=await db.query('SELECT snapshot FROM participants WHERE campaign_id=$1 AND employee_id=$2',[r.campaign_id,r.employee_id]);const corrections=await db.query('SELECT c.*,a.username FROM corrections c JOIN admins a ON a.id=c.admin_id WHERE c.response_id=$1 ORDER BY c.created_at',[r.id]);res.json({response:{...r,snapshot:p.snapshot},campaign:c,corrections});}));
+  app.get('/api/admin/campaigns/:id',asyncRoute(async(req,res)=>{await requireCampaignAvailable(db,req.params.id);const [c]=await db.query('SELECT * FROM campaigns WHERE id=$1',[req.params.id]);res.json({campaign:c,participants:await participationList(db,c.id)});}));
+  app.patch('/api/admin/campaigns/:id',asyncRoute(async(req,res)=>{
+    const {state,verifyIdentity}=req.body??{};
+    if(state===undefined&&verifyIdentity===undefined||state!==undefined&&!['open','closed'].includes(state)||verifyIdentity!==undefined&&typeof verifyIdentity!=='boolean')throw new DomainError('收集状态或校验开关设置无效');
+    await db.transaction(async tx=>{
+      await requireCampaignAvailable(tx,req.params.id,true);
+      const [c]=await tx.query('SELECT * FROM campaigns WHERE id=$1 FOR UPDATE',[req.params.id]);
+      if(state!==undefined&&state!==c.state){await tx.query('UPDATE campaigns SET state=$1 WHERE id=$2',[state,c.id]);await audit(tx,res.locals.admin.admin_id,'collection_state',c.id,state);}
+      if(verifyIdentity!==undefined&&verifyIdentity!==c.verify_identity){await tx.query('UPDATE campaigns SET verify_identity=$1 WHERE id=$2',[verifyIdentity,c.id]);await audit(tx,res.locals.admin.admin_id,'identity_verification',c.id,verifyIdentity?'enabled':'disabled');}
+    });res.json({ok:true});
+  }));
+  app.get('/api/admin/campaigns/:id/responses',asyncRoute(async(req,res)=>{await requireCampaignAvailable(db,req.params.id);const [c]=await db.query('SELECT mode FROM campaigns WHERE id=$1',[req.params.id]);if(!c)throw new DomainError('问卷不存在',404);if(c.mode==='anonymous'){const rows=await db.query('SELECT id,answers,submitted_day,valid FROM responses WHERE campaign_id=$1 AND valid=TRUE ORDER BY random()',[req.params.id]);res.json(rows);}else res.json(await db.query(`SELECT r.id,r.answers,r.submitted_at,r.valid,r.void_reason,r.returned_for_refill,COALESCE(p.snapshot,g.snapshot) snapshot,(r.registration_id IS NOT NULL) identity_unverified,(SELECT COUNT(*)::int FROM corrections c WHERE c.response_id=r.id) corrections_count FROM responses r ${responseIdentityJoin} WHERE r.campaign_id=$1 ORDER BY r.submitted_at DESC`,[req.params.id]));}));
+  app.get('/api/admin/responses/:id',asyncRoute(async(req,res)=>{const [r]=await db.query('SELECT * FROM responses WHERE id=$1',[req.params.id]);if(!r)throw new DomainError('答卷不存在',404);await requireCampaignAvailable(db,r.campaign_id);const [c]=await db.query('SELECT * FROM campaigns WHERE id=$1',[r.campaign_id]);if(c.mode==='anonymous'){res.json({response:{id:r.id,answers:r.answers,valid:r.valid},campaign:c,corrections:[]});return;}const [p]=await db.query('SELECT snapshot FROM '+(r.registration_id?'registrations':'participants')+' WHERE campaign_id=$1 AND employee_id=$2',[r.campaign_id,r.registration_id??r.employee_id]);const corrections=await db.query('SELECT c.*,a.username FROM corrections c JOIN admins a ON a.id=c.admin_id WHERE c.response_id=$1 ORDER BY c.created_at',[r.id]);res.json({response:{...r,snapshot:p.snapshot,identity_unverified:!!r.registration_id},campaign:c,corrections});}));
   app.post('/api/admin/responses/:id/corrections',asyncRoute(async(req,res)=>{const {content,reason}=req.body??{};if(typeof content!=='string'||!content.trim()||content.length>10000||typeof reason!=='string'||!reason.trim()||reason.length>2000)throw new DomainError('请填写更正内容与原因');const [r]=await db.query('SELECT mode,valid,campaign_id FROM responses WHERE id=$1',[req.params.id]);if(!r)throw new DomainError('答卷不存在',404);await requireCampaignAvailable(db,r.campaign_id);if(r.mode!=='named'||!r.valid)throw new DomainError('匿名或已作废答卷不能添加个人更正',409);await db.query('INSERT INTO corrections(id,response_id,content,reason,admin_id) VALUES($1,$2,$3,$4,$5)',[randomUUID(),req.params.id,content.trim(),reason.trim(),res.locals.admin.admin_id]);res.json({ok:true});}));
   async function invalidateForRefill(req:Request,res:Response,refill:boolean){
     const reason=req.body?.reason;
     if(typeof reason!=='string'||!reason.trim()||reason.length>2000)throw new DomainError(refill?'请填写退回重填原因':'请填写作废原因');
     await db.transaction(async tx=>{
-      const [target]=await tx.query('SELECT campaign_id,employee_id,mode FROM responses WHERE id=$1',[req.params.id]);
+      const [target]=await tx.query('SELECT campaign_id,employee_id,registration_id,mode FROM responses WHERE id=$1',[req.params.id]);
       if(!target)throw new DomainError('答卷不存在',404);
       if(target.mode!=='named')throw new DomainError('匿名问卷不提供按个人退回重填或重置',409);
       await requireCampaignAvailable(tx,target.campaign_id,true);
       // Use the same lock order as submission: campaign, participant, response.
       await tx.query('SELECT id FROM campaigns WHERE id=$1 FOR SHARE',[target.campaign_id]);
-      const [participant]=await tx.query('SELECT status FROM participants WHERE campaign_id=$1 AND employee_id=$2 FOR UPDATE',[target.campaign_id,target.employee_id]);
+      const table=target.registration_id?'registrations':'participants';
+      const [participant]=await tx.query('SELECT status FROM '+table+' WHERE campaign_id=$1 AND employee_id=$2 FOR UPDATE',[target.campaign_id,target.registration_id??target.employee_id]);
       if(!participant)throw new DomainError('本轮应填名单中没有此员工，无法退回',409);
       const [r]=await tx.query('SELECT * FROM responses WHERE id=$1 FOR UPDATE',[req.params.id]);
       if(!r.valid)throw new DomainError('该答卷已被退回或作废，请刷新答卷记录',409);
       await tx.query('UPDATE responses SET valid=FALSE,returned_for_refill=$1,void_reason=$2,void_admin=$3,void_at=NOW() WHERE id=$4',[refill,reason.trim(),res.locals.admin.admin_id,r.id]);
-      await tx.query("UPDATE participants SET status='pending',fill_version=fill_version+1,refill_required=$1,refill_reason=$2 WHERE campaign_id=$3 AND employee_id=$4",[refill,refill?reason.trim():null,r.campaign_id,r.employee_id]);
+      await tx.query("UPDATE "+table+" SET status='pending',fill_version=fill_version+1,refill_required=$1,refill_reason=$2 WHERE campaign_id=$3 AND employee_id=$4",[refill,refill?reason.trim():null,r.campaign_id,r.registration_id??r.employee_id]);
       await audit(tx,res.locals.admin.admin_id,refill?'return_for_refill':'void_response',r.id,reason.trim());
     });
     res.json({ok:true});
@@ -180,14 +192,33 @@ export async function createApp(db:Database,config:AppConfig){
   app.post('/api/admin/exports/:id/retry',asyncRoute(async(req,res)=>{const [job]=await db.query('SELECT campaign_id FROM export_jobs WHERE id=$1',[req.params.id]);if(!job)throw new DomainError('导出任务不存在',404);await requireCampaignAvailable(db,job.campaign_id);const rows=await db.query("UPDATE export_jobs SET status='pending',progress=0,error=NULL WHERE id=$1 AND status='failed' RETURNING id",[req.params.id]);if(!rows.length)throw new DomainError('只有失败的导出任务可以重试');res.json({ok:true});}));
   app.get('/api/admin/exports/:id/download',asyncRoute(async(req,res)=>{const [j]=await db.query('SELECT * FROM export_jobs WHERE id=$1',[req.params.id]);if(!j||j.status!=='completed'||!j.file_name)throw new DomainError('文件尚未生成',404);const file=path.join(config.dataDir,'exports',path.basename(j.file_name));try{await stat(file);}catch{throw new DomainError('文件不可用，请重新发起导出',404);}res.download(file,`问卷导出_${j.id.slice(0,8)}.${path.extname(j.file_name).slice(1)}`);}));
 
-  app.get('/api/public/surveys/:publicId',asyncRoute(async(req,res)=>{const [c]=await db.query('SELECT * FROM campaigns WHERE public_id=$1',[req.params.publicId]);if(!c)throw new DomainError('问卷不存在或链接无效',404);await requireCampaignAvailable(db,c.id);res.json({title:c.title,description:c.description,mode:c.mode,questions:c.questions,requiresSignature:c.requires_signature,consentText:c.consent_text,state:c.state,deadline:c.deadline,publicId:c.public_id});}));
+  app.get('/api/public/surveys/:publicId',asyncRoute(async(req,res)=>{const [c]=await db.query('SELECT * FROM campaigns WHERE public_id=$1',[req.params.publicId]);if(!c)throw new DomainError('问卷不存在或链接无效',404);await requireCampaignAvailable(db,c.id);res.json({title:c.title,description:c.description,mode:c.mode,questions:c.questions,requiresSignature:c.requires_signature,consentText:c.consent_text,state:c.state,deadline:c.deadline,verifyIdentity:c.verify_identity,publicId:c.public_id});}));
   app.post('/api/public/surveys/:publicId/verify',asyncRoute(async(req,res)=>{
-    const {name,employeeNo}=req.body??{};if(typeof name!=='string'||typeof employeeNo!=='string'||name.length>100||employeeNo.length>80)throw new DomainError('请填写姓名和工号');limited('verify:'+tokenHash(String(req.params.publicId)+name.trim()+employeeNo.trim()),15,600000);
-    const [c]=await db.query('SELECT * FROM campaigns WHERE public_id=$1',[req.params.publicId]);if(!c)throw new DomainError('问卷不存在',404);await requireCampaignAvailable(db,c.id);
-    const [p]=await db.query("SELECT * FROM participants WHERE campaign_id=$1 AND snapshot->>'employeeNo'=$2 AND snapshot->>'name'=$3",[c.id,employeeNo.trim(),name.trim()]);if(!p)throw new DomainError('姓名、工号与本轮应填名单不匹配，请核对或联系管理员');
-    if(p.status==='submitted'){res.json({submitted:true});return;}
-    if(!(c.mode==='named'&&p.refill_required))ensureOpen(c);
-    res.json({submitted:false,token:signParticipant({campaignId:c.id,employeeId:p.employee_id,fillVersion:p.fill_version},config.secret),...(c.mode==='named'?{employee:p.snapshot,...(p.refill_required?{refill:{reason:p.refill_reason}}:{})}:{})});
+    const {name,employeeNo='',department=''}=req.body??{};
+    if(typeof name!=='string'||!name.trim()||name.length>100||typeof employeeNo!=='string'||employeeNo.length>80||typeof department!=='string'||department.length>200)throw new DomainError('请填写有效的姓名、工号和部门信息');
+    limited('verify:'+tokenHash(String(req.params.publicId)+json([name.trim(),employeeNo.trim(),department.trim()])),15,600000);
+    const result=await db.transaction(async tx=>{
+      const [target]=await tx.query('SELECT id FROM campaigns WHERE public_id=$1',[req.params.publicId]);if(!target)throw new DomainError('问卷不存在',404);
+      await requireCampaignAvailable(tx,target.id,true);
+      const [c]=await tx.query('SELECT * FROM campaigns WHERE id=$1 FOR SHARE',[target.id]);
+      let [p]=await tx.query("SELECT * FROM participants WHERE campaign_id=$1 AND snapshot->>'employeeNo'=$2 AND snapshot->>'name'=$3",[c.id,employeeNo.trim(),name.trim()]);
+      let source:'roster'|'registration'='roster';
+      if(!p){
+        if(c.verify_identity)throw new DomainError('姓名、工号与本轮应填名单不匹配，请核对或联系管理员');
+        source='registration';
+        const key=tokenHash(json([name.trim(),employeeNo.trim(),department.trim()]));
+        [p]=await tx.query('SELECT * FROM registrations WHERE campaign_id=$1 AND entry_key=$2',[c.id,key]);
+        if(!p){
+          ensureOpen(c);
+          const id=randomUUID(),person={id,name:name.trim(),employeeNo:employeeNo.trim(),department:department.trim(),position:'',joinedAt:'',identityVerified:false};
+          await tx.query('INSERT INTO registrations(campaign_id,employee_id,entry_key,snapshot) VALUES($1,$2,$3,$4::jsonb) ON CONFLICT(campaign_id,entry_key) DO NOTHING',[c.id,id,key,json(person)]);
+          [p]=await tx.query('SELECT * FROM registrations WHERE campaign_id=$1 AND entry_key=$2',[c.id,key]);
+        }
+      }
+      if(p.status==='submitted')return {submitted:true};
+      if(!(c.mode==='named'&&p.refill_required))ensureOpen(c);
+      return {submitted:false,token:signParticipant({campaignId:c.id,employeeId:p.employee_id,fillVersion:p.fill_version,source},config.secret),...(c.mode==='named'?{employee:p.snapshot,...(p.refill_required?{refill:{reason:p.refill_reason}}:{})}:{})};
+    });res.json(result);
   }));
   app.post('/api/public/surveys/:publicId/submit',asyncRoute(async(req,res)=>{
     const identity=readParticipant(String(req.body?.token??''),config.secret);const [c]=await db.query('SELECT * FROM campaigns WHERE public_id=$1',[req.params.publicId]);if(!c||c.id!==identity.campaignId)throw new DomainError('填写凭证与本轮问卷不匹配',401);
@@ -196,11 +227,13 @@ export async function createApp(db:Database,config:AppConfig){
     const id=randomUUID();let duplicate=false;
     await db.transaction(async tx=>{
       await requireCampaignAvailable(tx,c.id,true);
-      const [currentCampaign]=await tx.query('SELECT state,deadline FROM campaigns WHERE id=$1 FOR SHARE',[c.id]);
-      const [p]=await tx.query('SELECT * FROM participants WHERE campaign_id=$1 AND employee_id=$2 FOR UPDATE',[c.id,identity.employeeId]);if(!p)throw new DomainError('本轮名单中没有此员工',403);if(identity.fillVersion!==p.fill_version)throw new DomainError('填写资格已更新，请重新扫码并核对姓名和工号后填写',409);if(p.status==='submitted'){duplicate=true;return;}
+      const [currentCampaign]=await tx.query('SELECT state,deadline,verify_identity FROM campaigns WHERE id=$1 FOR SHARE',[c.id]);
+      if(identity.source==='registration'&&currentCampaign.verify_identity)throw new DomainError('管理员已开启姓名工号校验，请联系管理员补充名单或重新开放免校验填写',409);
+      const table=identity.source==='registration'?'registrations':'participants';
+      const [p]=await tx.query('SELECT * FROM '+table+' WHERE campaign_id=$1 AND employee_id=$2 FOR UPDATE',[c.id,identity.employeeId]);if(!p)throw new DomainError('本轮名单中没有此员工',403);if(identity.fillVersion!==p.fill_version)throw new DomainError('填写资格已更新，请重新扫码并核对填写信息后填写',409);if(p.status==='submitted'){duplicate=true;return;}
       if(!(c.mode==='named'&&p.refill_required))ensureOpen(currentCampaign);
-      await tx.query('INSERT INTO responses(id,campaign_id,mode,employee_id,answers,signature,submitted_at) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7)',[id,c.id,c.mode,c.mode==='named'?identity.employeeId:null,json(answers),signature,c.mode==='named'?new Date().toISOString():null]);
-      await tx.query("UPDATE participants SET status='submitted',refill_required=FALSE,refill_reason=NULL WHERE campaign_id=$1 AND employee_id=$2",[c.id,identity.employeeId]);
+      await tx.query('INSERT INTO responses(id,campaign_id,mode,employee_id,answers,signature,submitted_at,registration_id) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8)',[id,c.id,c.mode,c.mode==='named'&&identity.source==='roster'?identity.employeeId:null,json(answers),signature,c.mode==='named'?new Date().toISOString():null,c.mode==='named'&&identity.source==='registration'?identity.employeeId:null]);
+      await tx.query("UPDATE "+table+" SET status='submitted',refill_required=FALSE,refill_reason=NULL WHERE campaign_id=$1 AND employee_id=$2",[c.id,identity.employeeId]);
     });
     // No anonymous response id or timestamp is returned or persisted with the participant identity.
     res.json({ok:true,alreadySubmitted:duplicate});
